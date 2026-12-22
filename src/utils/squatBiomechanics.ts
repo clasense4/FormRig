@@ -37,7 +37,11 @@ export const POSE_INDEX = {
   RIGHT_FOOT_INDEX: 32,
 } as const;
 
-export const MIN_VISIBILITY = 0.35;
+export const MIN_VISIBILITY = 0.58;
+export const MIN_JOINT_VISIBILITY = 0.45;
+export const MIN_PRESENCE = 0.58;
+export const MIN_JOINT_PRESENCE = 0.42;
+export const MIN_HEAD_VISIBILITY = 0.5;
 
 export const THRESHOLDS = {
   standingKnee: 158,
@@ -92,12 +96,18 @@ function getVis(lm: PoseLandmark | undefined): number {
   return lm.visibility ?? 1;
 }
 
+function getPres(lm: PoseLandmark | undefined): number {
+  if (!lm) return 0;
+  return lm.presence ?? 1;
+}
+
 function midpoint(a: PoseLandmark, b: PoseLandmark): PoseLandmark {
   return {
     x: (a.x + b.x) / 2,
     y: (a.y + b.y) / 2,
     z: (a.z + b.z) / 2,
     visibility: Math.min(getVis(a), getVis(b)),
+    presence: Math.min(getPres(a), getPres(b)),
   };
 }
 
@@ -108,6 +118,179 @@ function averageVisibility(landmarks: PoseLandmark[], indices: number[]): number
     sum += getVis(landmarks[idx]);
   }
   return sum / indices.length;
+}
+
+function averagePresence(landmarks: PoseLandmark[], indices: number[]): number {
+  if (indices.length === 0) return 0;
+  let sum = 0;
+  for (const idx of indices) {
+    sum += getPres(landmarks[idx]);
+  }
+  return sum / indices.length;
+}
+
+function isInFrame(lm: PoseLandmark | undefined, margin = 0.08): boolean {
+  if (!lm) return false;
+  return (
+    Number.isFinite(lm.x) &&
+    Number.isFinite(lm.y) &&
+    lm.x >= -margin &&
+    lm.x <= 1 + margin &&
+    lm.y >= -margin &&
+    lm.y <= 1 + margin
+  );
+}
+
+function hasValidHeadAnchor(landmarks: PoseLandmark[]): { ok: boolean; head: PoseLandmark | null } {
+  const candidates = [
+    landmarks[POSE_INDEX.NOSE],
+    landmarks[POSE_INDEX.LEFT_EAR],
+    landmarks[POSE_INDEX.RIGHT_EAR],
+  ];
+  let best: PoseLandmark | null = null;
+  let bestScore = 0;
+
+  for (const lm of candidates) {
+    if (!lm || !isInFrame(lm)) continue;
+    const vis = getVis(lm);
+    const pres = getPres(lm);
+    const score = Math.min(vis, pres);
+    if (vis >= MIN_HEAD_VISIBILITY && pres >= MIN_JOINT_PRESENCE && score > bestScore) {
+      bestScore = score;
+      best = lm;
+    }
+  }
+  return { ok: best !== null, head: best };
+}
+
+function segLen(a: PoseLandmark, b: PoseLandmark): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/**
+ * Validates that detected landmarks plausibly represent a full-body human
+ * (standing or squatting) rather than a chair, doorframe, coat, or other object.
+ */
+export function isPlausibleHumanPose(
+  landmarks: PoseLandmark[],
+  viewMode: CameraViewMode,
+): boolean {
+  if (!landmarks || landmarks.length < 29) {
+    return false;
+  }
+
+  const headCheck = hasValidHeadAnchor(landmarks);
+  if (!headCheck.ok || !headCheck.head) {
+    return false;
+  }
+  const head = headCheck.head;
+
+  if (viewMode === 'front') {
+    const core = [
+      POSE_INDEX.LEFT_SHOULDER,
+      POSE_INDEX.RIGHT_SHOULDER,
+      POSE_INDEX.LEFT_HIP,
+      POSE_INDEX.RIGHT_HIP,
+      POSE_INDEX.LEFT_KNEE,
+      POSE_INDEX.RIGHT_KNEE,
+      POSE_INDEX.LEFT_ANKLE,
+      POSE_INDEX.RIGHT_ANKLE,
+    ];
+    for (const idx of core) {
+      const lm = landmarks[idx];
+      if (!isInFrame(lm) || getVis(lm) < MIN_JOINT_VISIBILITY || getPres(lm) < MIN_JOINT_PRESENCE) {
+        return false;
+      }
+    }
+    if (averageVisibility(landmarks, core) < MIN_VISIBILITY) return false;
+    if (averagePresence(landmarks, core) < MIN_PRESENCE) return false;
+
+    const ls = landmarks[POSE_INDEX.LEFT_SHOULDER];
+    const rs = landmarks[POSE_INDEX.RIGHT_SHOULDER];
+    const lh = landmarks[POSE_INDEX.LEFT_HIP];
+    const rh = landmarks[POSE_INDEX.RIGHT_HIP];
+    const lk = landmarks[POSE_INDEX.LEFT_KNEE];
+    const rk = landmarks[POSE_INDEX.RIGHT_KNEE];
+    const la = landmarks[POSE_INDEX.LEFT_ANKLE];
+    const ra = landmarks[POSE_INDEX.RIGHT_ANKLE];
+
+    const midShoulder = midpoint(ls, rs);
+    const midHip = midpoint(lh, rh);
+    const midKnee = midpoint(lk, rk);
+    const midAnkle = midpoint(la, ra);
+
+    // Upright vertical ordering (allows deep squat foreshortening).
+    if (head.y >= midHip.y - 0.04) return false;
+    if (midHip.y <= midShoulder.y - 0.03) return false;
+    if (midAnkle.y <= midKnee.y - 0.03) return false;
+    if (midAnkle.y - head.y < 0.28) return false;
+
+    // Human-scale body widths & segment lengths.
+    const shoulderWidth = segLen(ls, rs);
+    const hipWidth = segLen(lh, rh);
+    const torsoLen = segLen(midShoulder, midHip);
+    const avgShinLen = (segLen(lk, la) + segLen(rk, ra)) / 2;
+
+    if (shoulderWidth < 0.035 || hipWidth < 0.025) return false;
+    if (torsoLen < 0.075 || avgShinLen < 0.065) return false;
+    // Reject absurdly flattened/elongated shapes (e.g. horizontal bars or poles).
+    if (avgShinLen / torsoLen < 0.35 || avgShinLen / torsoLen > 2.2) return false;
+    if (shoulderWidth / torsoLen > 1.8) return false;
+    return true;
+  }
+
+  // Side view: validate the cleaner side facing the camera.
+  const leftIndices = [
+    POSE_INDEX.LEFT_SHOULDER,
+    POSE_INDEX.LEFT_HIP,
+    POSE_INDEX.LEFT_KNEE,
+    POSE_INDEX.LEFT_ANKLE,
+  ];
+  const rightIndices = [
+    POSE_INDEX.RIGHT_SHOULDER,
+    POSE_INDEX.RIGHT_HIP,
+    POSE_INDEX.RIGHT_KNEE,
+    POSE_INDEX.RIGHT_ANKLE,
+  ];
+  const leftConf = averageVisibility(landmarks, leftIndices);
+  const rightConf = averageVisibility(landmarks, rightIndices);
+  const activeIndices = leftConf >= rightConf ? leftIndices : rightIndices;
+
+  for (const idx of activeIndices) {
+    const lm = landmarks[idx];
+    if (!isInFrame(lm) || getVis(lm) < MIN_JOINT_VISIBILITY || getPres(lm) < MIN_JOINT_PRESENCE) {
+      return false;
+    }
+  }
+  if (averageVisibility(landmarks, activeIndices) < MIN_VISIBILITY) return false;
+  if (averagePresence(landmarks, activeIndices) < MIN_PRESENCE) return false;
+
+  const [shoulderIdx, hipIdx, kneeIdx, ankleIdx] = activeIndices;
+  const shoulder = landmarks[shoulderIdx];
+  const hip = landmarks[hipIdx];
+  const knee = landmarks[kneeIdx];
+  const ankle = landmarks[ankleIdx];
+
+  // Upright vertical ordering (allows deep forward-lean squat).
+  if (head.y >= hip.y - 0.03) return false;
+  if (hip.y <= shoulder.y - 0.04) return false;
+  if (ankle.y <= knee.y - 0.04) return false;
+  if (ankle.y - head.y < 0.28) return false;
+
+  // Segment length & human limb-ratio sanity checks.
+  const torsoLen = segLen(shoulder, hip);
+  const femurLen = segLen(hip, knee);
+  const shinLen = segLen(knee, ankle);
+  if (torsoLen < 0.08 || femurLen < 0.06 || shinLen < 0.06) return false;
+
+  const femurToTorso = femurLen / torsoLen;
+  const shinToTorso = shinLen / torsoLen;
+  const shinToFemur = shinLen / femurLen;
+  if (femurToTorso < 0.4 || femurToTorso > 2.1) return false;
+  if (shinToTorso < 0.4 || shinToTorso > 2.1) return false;
+  if (shinToFemur < 0.4 || shinToFemur > 2.1) return false;
+
+  return true;
 }
 
 function emptyAnalysis(viewMode: CameraViewMode, confidence: number): FrameAnalysis {
@@ -200,24 +383,24 @@ export function extractJointAngles(
   const leftConf = averageVisibility(landmarks, leftIndices);
   const rightConf = averageVisibility(landmarks, rightIndices);
 
+  if (!isPlausibleHumanPose(landmarks, viewMode)) {
+    return {
+      angles: {
+        kneeAngle: 180,
+        hipAngle: 180,
+        torsoLean: 0,
+        shinAngle: 0,
+        hipDepthDelta: -1,
+        kneeValgusRatio: 1,
+        hipLevelDelta: 0,
+        activeSide: 'both',
+      },
+      confidence: Math.max(leftConf, rightConf),
+      ok: false,
+    };
+  }
+
   if (viewMode === 'front') {
-    const overallConf = Math.min(leftConf, rightConf);
-    if (overallConf < MIN_VISIBILITY) {
-      return {
-        angles: {
-          kneeAngle: 180,
-          hipAngle: 180,
-          torsoLean: 0,
-          shinAngle: 0,
-          hipDepthDelta: -1,
-          kneeValgusRatio: 1,
-          hipLevelDelta: 0,
-          activeSide: 'both',
-        },
-        confidence: overallConf,
-        ok: false,
-      };
-    }
 
     const ls = landmarks[POSE_INDEX.LEFT_SHOULDER];
     const rs = landmarks[POSE_INDEX.RIGHT_SHOULDER];

@@ -173,10 +173,10 @@ export default function App() {
 
       <main>
         {activeTab === 'live' && (
-          <div className="mx-auto max-w-[1400px] px-4 py-5 sm:px-6 sm:py-6">
+          <div className="mx-auto max-w-[1400px] px-3 py-3 sm:px-6 sm:py-6">
             {/* Compact Heading Line */}
-            <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-              <h1 className="text-xl font-bold tracking-tight text-ink sm:text-2xl">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-1.5 sm:mb-4 sm:gap-2">
+              <h1 className="text-lg font-bold tracking-tight text-ink sm:text-2xl">
                 Squat Auto-Rig &amp; Form Check
               </h1>
               <p className="text-xs text-ink-muted">
@@ -189,7 +189,7 @@ export default function App() {
             </div>
 
             {/* Asymmetric Split Console */}
-            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
+            <div className="grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
               <div className="flex flex-col gap-4">
                 <PoseStage
                   inputSource={inputSource}

@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  POSE_INDEX,
   angleFromVertical,
   analyzeSquatFrame,
   calculateAngle,
   createRepMachine,
+  isPlausibleHumanPose,
   stepRepMachine,
 } from './squatBiomechanics';
-import { generateDemoPose } from './demoPoseGenerator';
+import { PREVIEW_PRESETS, generateDemoPose } from './demoPoseGenerator';
 import type { PoseLandmark } from '../types/squat';
 
 test('calculateAngle returns accurate geometric angles', () => {
@@ -119,4 +121,54 @@ test('descending through mid-range does not prematurely nag Too shallow', () => 
   assert.equal(analysis.tracking, true);
   assert.notEqual(analysis.muscleStatus, 'shallow');
   assert.equal(analysis.issues.some((i) => i.id === 'depth'), false);
+});
+
+test('all preview presets pass human pose plausibility across squat phases', () => {
+  for (const preset of PREVIEW_PRESETS) {
+    for (const phase of [0, 0.25, 0.5, 0.75]) {
+      const lm = generateDemoPose(preset.id, phase);
+      assert.equal(
+        isPlausibleHumanPose(lm, preset.viewMode),
+        true,
+        `${preset.id} at phase ${phase} should be valid`,
+      );
+    }
+  }
+});
+
+test('rejects non-human pose missing visible head anchor', () => {
+  const chairLike = generateDemoPose('proper', 0.2).map((lm) => ({ ...lm }));
+  chairLike[POSE_INDEX.NOSE].visibility = 0.1;
+  chairLike[POSE_INDEX.LEFT_EAR].visibility = 0.1;
+  chairLike[POSE_INDEX.RIGHT_EAR].visibility = 0.1;
+
+  assert.equal(isPlausibleHumanPose(chairLike, 'side'), false);
+  assert.equal(analyzeSquatFrame(chairLike, 'side').tracking, false);
+});
+
+test('rejects pose with low landmark presence even when visibility is high', () => {
+  const ghostObject = generateDemoPose('proper', 0.5).map((lm) => ({
+    ...lm,
+    visibility: 0.9,
+    presence: 0.25,
+  }));
+
+  assert.equal(isPlausibleHumanPose(ghostObject, 'side'), false);
+});
+
+test('rejects tiny distant object and impossible limb proportions', () => {
+  // Tiny object scaled down to 20% height in frame center
+  const tiny = generateDemoPose('proper', 0.0).map((lm) => ({
+    ...lm,
+    x: 0.5 + (lm.x - 0.5) * 0.25,
+    y: 0.5 + (lm.y - 0.5) * 0.25,
+  }));
+  assert.equal(isPlausibleHumanPose(tiny, 'side'), false);
+
+  // Wildly stretched shin resembling a wall/pole
+  const warped = generateDemoPose('proper', 0.0).map((lm) => ({ ...lm }));
+  warped[POSE_INDEX.RIGHT_ANKLE] = { x: 0.5, y: 0.99, z: 0, visibility: 0.95 };
+  warped[POSE_INDEX.RIGHT_KNEE] = { x: 0.5, y: 0.48, z: 0, visibility: 0.95 };
+  warped[POSE_INDEX.RIGHT_HIP] = { x: 0.5, y: 0.42, z: 0, visibility: 0.95 };
+  assert.equal(isPlausibleHumanPose(warped, 'side'), false);
 });

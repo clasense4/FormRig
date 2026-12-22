@@ -65,6 +65,8 @@ interface PoseStageProps {
 }
 
 const PREVIEW_CYCLE_MS = 3200;
+const LOCK_ON_FRAMES = 3;
+const DROP_GRACE_FRAMES = 2;
 
 export function PoseStage({
   inputSource,
@@ -96,6 +98,7 @@ export function PoseStage({
   const [modelStatus, setModelStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [videoFileName, setVideoFileName] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [hasPersonLock, setHasPersonLock] = useState(false);
 
   // Refs read inside the rAF loop so React state changes never tear down the loop.
   const inputSourceRef = useRef(inputSource);
@@ -115,6 +118,10 @@ export function PoseStage({
   const lastFrameTimeRef = useRef(0);
   const lastUiPushRef = useRef(0);
   const lastVideoTimeRef = useRef(-1);
+  const lastRawLandmarksRef = useRef<PoseLandmark[] | null>(null);
+  const consecutiveValidRef = useRef(0);
+  const consecutiveInvalidRef = useRef(0);
+  const trackingLockedRef = useRef(false);
   const repMachineRef = useRef(createRepMachine());
   const onAnalysisUpdateRef = useRef(onAnalysisUpdate);
   const onRepCompleteRef = useRef(onRepComplete);
@@ -130,6 +137,11 @@ export function PoseStage({
 
   useEffect(() => {
     repMachineRef.current = createRepMachine();
+    lastRawLandmarksRef.current = null;
+    consecutiveValidRef.current = 0;
+    consecutiveInvalidRef.current = 0;
+    trackingLockedRef.current = false;
+    setHasPersonLock(false);
     dirtyRef.current = true;
   }, [resetSignal, presetId, inputSource, viewMode, displayOptions]);
 
@@ -166,12 +178,17 @@ export function PoseStage({
   }, []);
 
   const openCameraStream = useCallback(async (facing: CameraFacingMode): Promise<MediaStream> => {
+    const isPortraitViewport =
+      typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+    const idealWidth = isPortraitViewport ? 720 : 1280;
+    const idealHeight = isPortraitViewport ? 1280 : 720;
+
     try {
       return await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { exact: facing },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: idealWidth },
+          height: { ideal: idealHeight },
         },
         audio: false,
       });
@@ -183,8 +200,8 @@ export function PoseStage({
           return await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: { ideal: facing },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
+              width: { ideal: idealWidth },
+              height: { ideal: idealHeight },
             },
             audio: false,
           });
@@ -244,6 +261,11 @@ export function PoseStage({
           await videoEl.play().catch(() => {});
         }
         lastVideoTimeRef.current = -1;
+        lastRawLandmarksRef.current = null;
+        consecutiveValidRef.current = 0;
+        consecutiveInvalidRef.current = 0;
+        trackingLockedRef.current = false;
+        setHasPersonLock(false);
         onCameraLoadingChange(false);
         onInputSourceChange('webcam');
         await ensureModelLoaded();
@@ -474,12 +496,12 @@ export function PoseStage({
           previewPhaseRef.current = (previewPhaseRef.current + dt / PREVIEW_CYCLE_MS) % 1;
         }
         landmarks = generateDemoPose(presetIdRef.current, previewPhaseRef.current);
-        const stageSide = Math.min(cssW * 0.92, cssH * 0.94);
+        const stageSide = Math.min(cssW * 0.92, cssH * 0.9);
         renderRect = {
           offsetX: (cssW - stageSide) / 2,
-          offsetY: cssH * 0.02,
+          offsetY: cssH * 0.10,
           drawWidth: stageSide,
-          drawHeight: cssH * 0.85,
+          drawHeight: cssH * 0.77,
         };
       } else {
         ctx.fillStyle = '#0A0D12';
@@ -522,14 +544,42 @@ export function PoseStage({
           const landmarker = landmarkerRef.current;
           if (landmarker && videoEl.currentTime !== lastVideoTimeRef.current) {
             lastVideoTimeRef.current = videoEl.currentTime;
+            let detected: PoseLandmark[] | null = null;
             try {
               const result = landmarker.detectForVideo(videoEl, now);
               if (result.landmarks && result.landmarks.length > 0) {
-                landmarks = result.landmarks[0] as PoseLandmark[];
+                detected = result.landmarks[0] as PoseLandmark[];
               }
             } catch {
               // Skip transient decode error on frame seek.
             }
+
+            const candidateAnalysis = analyzeSquatFrame(
+              detected ?? [],
+              activeView,
+              repMachineRef.current.phase,
+              repMachineRef.current.hadGoodMorning,
+            );
+
+            if (detected && candidateAnalysis.tracking) {
+              consecutiveValidRef.current += 1;
+              consecutiveInvalidRef.current = 0;
+              lastRawLandmarksRef.current = detected;
+              if (consecutiveValidRef.current >= LOCK_ON_FRAMES) {
+                trackingLockedRef.current = true;
+              }
+            } else {
+              consecutiveValidRef.current = 0;
+              consecutiveInvalidRef.current += 1;
+              if (consecutiveInvalidRef.current >= DROP_GRACE_FRAMES) {
+                trackingLockedRef.current = false;
+                lastRawLandmarksRef.current = null;
+              }
+            }
+          }
+
+          if (trackingLockedRef.current && lastRawLandmarksRef.current) {
+            landmarks = lastRawLandmarksRef.current;
           }
         }
       }
@@ -567,6 +617,9 @@ export function PoseStage({
                 : 'standing'
             : repMachineRef.current.phase;
         onAnalysisUpdateRef.current(analysis, displayPhase);
+        if (mode !== 'preview') {
+          setHasPersonLock(trackingLockedRef.current && analysis.tracking);
+        }
         if (mode === 'preview') {
           setPhaseValue(previewPhaseRef.current);
         }
@@ -595,7 +648,11 @@ export function PoseStage({
       {/* Primary Viewport Stage */}
       <div
         ref={containerRef}
-        className="relative aspect-[4/3] sm:aspect-[16/10] w-full overflow-hidden rounded-lg border border-line bg-surface lg:aspect-auto lg:h-[470px] xl:h-[500px]"
+        className={`relative w-full overflow-hidden rounded-lg border border-line bg-surface sm:h-auto sm:aspect-[16/10] sm:min-h-0 sm:max-h-none lg:aspect-auto lg:h-[470px] xl:h-[500px] ${
+          inputSource === 'preview'
+            ? 'h-[48svh] min-h-[350px] max-h-[460px]'
+            : 'h-[64svh] min-h-[420px] max-h-[680px]'
+        }`}
       >
         <canvas
           ref={canvasRef}
@@ -641,6 +698,21 @@ export function PoseStage({
             </div>
           </div>
         )}
+
+        {/* Calm prompt when camera/video is active but no full human body is locked */}
+        {(inputSource === 'webcam' || inputSource === 'video') &&
+          modelStatus === 'ready' &&
+          !modelError &&
+          !hasPersonLock && (
+            <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-center">
+              <div className="rounded-md border border-line-strong/80 bg-canvas/85 px-3.5 py-2 text-center backdrop-blur-[2px]">
+                <p className="text-xs font-semibold text-ink">No person detected</p>
+                <p className="mt-0.5 text-[11px] text-ink-muted">
+                  Step back so head, hips, knees, and ankles fit inside frame
+                </p>
+              </div>
+            </div>
+          )}
 
         {/* Model Error Banner */}
         {modelError && inputSource !== 'preview' && (

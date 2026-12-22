@@ -3,6 +3,7 @@ export interface PoseLandmark {
   y: number;
   z: number;
   visibility?: number;
+  presence?: number;
 }
 
 export type InputSource = 'preview' | 'webcam' | 'video';
