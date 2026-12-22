@@ -1,0 +1,6 @@
+{
+  "name": "FormRig",
+  "description": "Real-time webcam squat pose estimation and auto-rig form coach for muscle stimulus and lower-back safety.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
